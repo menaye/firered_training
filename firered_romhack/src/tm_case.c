@@ -1158,11 +1158,14 @@ static void Task_SelectedTMHM_Sell(u8 taskId)
 {
     s16 * data = gTasks[taskId].data;
 
-    if (ItemId_GetPrice(gSpecialVar_ItemId) == 0)
+    if ((gSpecialVar_ItemId >= ITEM_TM01 && gSpecialVar_ItemId < ITEM_HM01)
+     || ItemId_GetPrice(gSpecialVar_ItemId) == 0)
     {
-        // Can't sell TM/HMs with no price (by default this is just the HMs)
         CopyItemName(gSpecialVar_ItemId, gStringVar1);
-        StringExpandPlaceholders(gStringVar4, gText_OhNoICantBuyThat);
+        if (ItemId_GetPrice(gSpecialVar_ItemId) == 0)
+            StringExpandPlaceholders(gStringVar4, gText_OhNoICantBuyThat);
+        else
+            StringCopy(gStringVar4, gText_TMsCannotBeSold);
         PrintMessageWithFollowupTask(taskId, GetDialogBoxFontId(), gStringVar4, CloseMessageAndReturnToList);
     }
     else

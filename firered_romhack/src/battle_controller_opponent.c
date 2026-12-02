@@ -1354,9 +1354,17 @@ static void OpponentHandleChooseMove(void)
 
     if (gBattleTypeFlags & (BATTLE_TYPE_TRAINER | BATTLE_TYPE_FIRST_BATTLE | BATTLE_TYPE_SAFARI | BATTLE_TYPE_ROAMER))
     {
-
-        BattleAI_SetupAIData();
-        chosenMoveId = BattleAI_ChooseMoveOrAction();
+        if (gBattleResources->ai->plannedMoveValid)
+        {
+            chosenMoveId = gBattleResources->ai->plannedMove;
+            gBattlerTarget = gBattleResources->ai->plannedTarget;
+            gBattleResources->ai->plannedMoveValid = FALSE;
+        }
+        else
+        {
+            BattleAI_SetupAIData();
+            chosenMoveId = BattleAI_ChooseMoveOrAction();
+        }
 
         switch (chosenMoveId)
         {

@@ -276,7 +276,10 @@ struct AI_ThinkingStruct
     u32 aiFlags;
     u8 aiAction;
     u8 aiLogicId;
-    u8 filler12[6];
+    u8 plannedMove;
+    u8 plannedTarget;
+    u8 plannedMoveValid;
+    u8 filler15[3];
     u8 simulatedRNG[4];
 };
 
@@ -296,10 +299,16 @@ struct PlayerPartyKnowledge
 {
     u16 moves[MAX_MON_MOVES];
     u16 item;
+    u16 species;
+    u16 hp;
+    u16 maxHP;
     u8 ability;
+    u8 level;
+    u32 status;
     bool8 itemKnown;
     bool8 abilityKnown;
     bool8 revealed;
+    bool8 hpKnown;
 };
 
 #ifndef BUGFIX
@@ -480,7 +489,8 @@ struct BattleStruct
         struct LinkBattlerHeader linkBattlerHeader;
         struct MultiBattlePokemonTx multiBattleMons[3];
     } multiBuffer;
-    u8 padding_1E4[0x1C];
+    u16 consumedHeldItems[PARTY_SIZE];
+    u8 padding_1F0[0x10];
 }; // size == 0x200 bytes
 
 extern struct BattleStruct *gBattleStruct;

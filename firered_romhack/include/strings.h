@@ -776,6 +776,8 @@ extern const u8 gText_NoThanks_2[];
 extern const u8 gText_HelixFossil[];
 extern const u8 gText_DomeFossil[];
 extern const u8 gText_OldAmber[];
+extern const u8 gText_RootFossil[];
+extern const u8 gText_ClawFossil[];
 extern const u8 gText_TradeCenter[];
 extern const u8 gText_Colosseum[];
 extern const u8 gText_GameLinkCable[];
@@ -959,6 +961,8 @@ extern const u8 gText_InBagVar1[];
 extern const u8 gText_Var1AndYouWantedVar2[];
 extern const u8 gText_HereYouGoThankYou[];
 extern const u8 gText_NoMoreRoomForThis[];
+extern const u8 gText_AlreadyHaveTM[];
+extern const u8 gText_TMsCannotBeSold[];
 
 // pokedex_screen
 extern const u8 gText_PokedexTableOfContents[];

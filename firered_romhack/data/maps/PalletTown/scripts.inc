@@ -167,10 +167,16 @@ PalletTown_Movement_PlayerWalkToLabFromHouse::
 	step_end
 
 PalletTown_EventScript_Roxanne::
+	goto_if_set FLAG_SYS_GAME_CLEAR, PalletTown_EventScript_RoxanneRematch
 	specialvar VAR_RESULT, BeginTrainerDrill
 	goto_if_eq VAR_RESULT, FALSE, PalletTown_EventScript_RoxanneDrillUnavailable
 	trainerbattle_single TRAINER_PALLET_TOWN_ROXANNE, PalletTown_Text_RoxanneIntro, PalletTown_Text_RoxanneDefeat
 	msgbox PalletTown_Text_RoxanneAfter, MSGBOX_AUTOCLOSE
+	end
+
+PalletTown_EventScript_RoxanneRematch::
+	trainerbattle_double TRAINER_LEADER_ROXANNE, PalletTown_Text_RoxanneRematchIntro, PalletTown_Text_RoxanneRematchDefeat, PalletTown_Text_RoxanneRematchNotEnoughMons
+	msgbox PalletTown_Text_RoxanneRematchAfter, MSGBOX_AUTOCLOSE
 	end
 
 PalletTown_EventScript_RoxanneDrillUnavailable::

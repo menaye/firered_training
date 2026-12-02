@@ -13,6 +13,7 @@
 #include "constants/songs.h"
 #include "constants/seagallop.h"
 #include "constants/menu.h"
+#include "constants/flags.h"
 
 #define GFXTAG_FOSSIL 7000
 
@@ -25,6 +26,7 @@ struct MultichoiceListStruct
 };
 
 static EWRAM_DATA u8 sDelay = 0;
+static EWRAM_DATA struct MenuAction sFossilMultichoiceList[6];
 
 static void DrawVerticalMultichoiceMenu(u8 left, u8 top, u8 mcId, u8 ignoreBpress, u8 initPos);
 static u8 GetMCWindowHeight(u8 count);
@@ -37,6 +39,8 @@ static void CreatePCMenuWindow(void);
 static bool8 PicboxWait(void);
 static void DestroyScriptMenuWindow(u8 windowId);
 static u8 CreateWindowFromRect(u8 left, u8 top, u8 width, u8 height);
+static u8 BuildFossilMultichoiceMenu(void);
+static u8 GetFossilMultichoiceSelection(u8 input);
 
 
 static const struct MenuAction sMultichoiceList_YesNo[] = {
@@ -703,6 +707,62 @@ bool8 ScriptMenu_MultichoiceWithDefault(u8 left, u8 top, u8 mcId, u8 ignoreBpres
     return TRUE;
 }
 
+static u8 BuildFossilMultichoiceMenu(void)
+{
+    u8 count = 0;
+
+    if (FlagGet(FLAG_GOT_HELIX_FOSSIL) && !FlagGet(FLAG_REVIVED_HELIX))
+        sFossilMultichoiceList[count++].text = gText_HelixFossil;
+    if (FlagGet(FLAG_GOT_DOME_FOSSIL) && !FlagGet(FLAG_REVIVED_DOME))
+        sFossilMultichoiceList[count++].text = gText_DomeFossil;
+    if (FlagGet(FLAG_GOT_OLD_AMBER) && !FlagGet(FLAG_REVIVED_AMBER))
+        sFossilMultichoiceList[count++].text = gText_OldAmber;
+    if (FlagGet(FLAG_GOT_CLAW_FOSSIL) && !FlagGet(FLAG_REVIVED_CLAW))
+        sFossilMultichoiceList[count++].text = gText_ClawFossil;
+    if (FlagGet(FLAG_GOT_ROOT_FOSSIL) && !FlagGet(FLAG_REVIVED_ROOT))
+        sFossilMultichoiceList[count++].text = gText_RootFossil;
+
+    sFossilMultichoiceList[count].text = gOtherText_Exit;
+    return count + 1;
+}
+
+static u8 GetFossilMultichoiceSelection(u8 input)
+{
+    u8 visibleIndex = 0;
+
+    if (FlagGet(FLAG_GOT_HELIX_FOSSIL) && !FlagGet(FLAG_REVIVED_HELIX))
+    {
+        if (input == visibleIndex)
+            return 1;
+        visibleIndex++;
+    }
+    if (FlagGet(FLAG_GOT_DOME_FOSSIL) && !FlagGet(FLAG_REVIVED_DOME))
+    {
+        if (input == visibleIndex)
+            return 2;
+        visibleIndex++;
+    }
+    if (FlagGet(FLAG_GOT_OLD_AMBER) && !FlagGet(FLAG_REVIVED_AMBER))
+    {
+        if (input == visibleIndex)
+            return 3;
+        visibleIndex++;
+    }
+    if (FlagGet(FLAG_GOT_CLAW_FOSSIL) && !FlagGet(FLAG_REVIVED_CLAW))
+    {
+        if (input == visibleIndex)
+            return 4;
+        visibleIndex++;
+    }
+    if (FlagGet(FLAG_GOT_ROOT_FOSSIL) && !FlagGet(FLAG_REVIVED_ROOT))
+    {
+        if (input == visibleIndex)
+            return 5;
+    }
+
+    return SCR_MENU_CANCEL;
+}
+
 static void DrawVerticalMultichoiceMenu(u8 left, u8 top, u8 mcId, u8 ignoreBpress, u8 initPos)
 {
     s32 i;
@@ -717,8 +777,16 @@ static void DrawVerticalMultichoiceMenu(u8 left, u8 top, u8 mcId, u8 ignoreBpres
     if ((ignoreBpress & 2) || QL_AvoidDisplay(QL_DestroyAbortedDisplay) != TRUE)
     {
         ignoreBpress &= 1;
-        count = sMultichoiceLists[mcId].count;
-        list = sMultichoiceLists[mcId].list;
+        if (mcId == MULTICHOICE_FOSSILS)
+        {
+            count = BuildFossilMultichoiceMenu();
+            list = sFossilMultichoiceList;
+        }
+        else
+        {
+            count = sMultichoiceLists[mcId].count;
+            list = sMultichoiceLists[mcId].list;
+        }
         strWidth = 0;
         for (i = 0; i < count; i++)
         {
@@ -825,7 +893,10 @@ static void Task_MultichoiceMenu_HandleInput(u8 taskId)
                 gSpecialVar_Result = SCR_MENU_CANCEL;
                 break;
             default:
-                gSpecialVar_Result = input;
+                if (tMultichoiceId == MULTICHOICE_FOSSILS)
+                    gSpecialVar_Result = GetFossilMultichoiceSelection(input);
+                else
+                    gSpecialVar_Result = input;
                 break;
             }
             DestroyScriptMenuWindow(tWindowId);

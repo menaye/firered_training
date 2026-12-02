@@ -2271,6 +2271,9 @@ static void BattleStartClearSetData(void)
     for (i = 0; i < BATTLE_COMMUNICATION_ENTRIES_COUNT; i++)
         gBattleCommunication[i] = 0;
 
+    for (i = 0; i < PARTY_SIZE; i++)
+        gBattleStruct->consumedHeldItems[i] = ITEM_NONE;
+
     gPauseCounterBattle = 0;
     gBattleMoveDamage = 0;
     gIntroSlideFlags = 0;
@@ -3826,6 +3829,16 @@ static void HandleEndTurn_FinishBattle(void)
 {
     if (gCurrentActionFuncId == B_ACTION_TRY_FINISH || gCurrentActionFuncId == B_ACTION_FINISHED)
     {
+        s32 i;
+
+        for (i = 0; i < PARTY_SIZE; i++)
+        {
+            u16 heldItem = GetMonData(&gPlayerParty[i], MON_DATA_HELD_ITEM, NULL);
+
+            if (gBattleStruct->consumedHeldItems[i] != ITEM_NONE && heldItem == ITEM_NONE)
+                SetMonData(&gPlayerParty[i], MON_DATA_HELD_ITEM, &gBattleStruct->consumedHeldItems[i]);
+        }
+
         if (!(gBattleTypeFlags & (BATTLE_TYPE_TRAINER_TOWER | BATTLE_TYPE_EREADER_TRAINER | BATTLE_TYPE_OLD_MAN_TUTORIAL | BATTLE_TYPE_BATTLE_TOWER | BATTLE_TYPE_SAFARI | BATTLE_TYPE_FIRST_BATTLE | BATTLE_TYPE_LINK)))
         {
             for (gActiveBattler = 0; gActiveBattler < gBattlersCount; gActiveBattler++)

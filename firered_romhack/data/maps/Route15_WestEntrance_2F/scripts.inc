@@ -47,12 +47,14 @@ Route15_WestEntrance_2F_EventScript_AskAboutFossil::
 	checkitemspace ITEM_HELIX_FOSSIL
 	goto_if_eq VAR_RESULT, FALSE, Aide_EventScript_NoRoomForItem
 	giveitem_msg Route15_WestEntrance_2F_Text_ReceivedItemFromAide, ITEM_HELIX_FOSSIL, 1, MUS_OBTAIN_KEY_ITEM
+	setflag FLAG_GOT_HELIX_FOSSIL
 	goto Route15_WestEntrance_2F_EventScript_FossilGiven
 
 Route15_WestEntrance_2F_EventScript_GiveDomeFossil::
 	checkitemspace ITEM_DOME_FOSSIL
 	goto_if_eq VAR_RESULT, FALSE, Aide_EventScript_NoRoomForItem
 	giveitem_msg Route15_WestEntrance_2F_Text_ReceivedItemFromAide, ITEM_DOME_FOSSIL, 1, MUS_OBTAIN_KEY_ITEM
+	setflag FLAG_GOT_DOME_FOSSIL
 
 Route15_WestEntrance_2F_EventScript_FossilGiven::
 	setflag FLAG_GOT_FOSSIL_FROM_OAKS_AIDE

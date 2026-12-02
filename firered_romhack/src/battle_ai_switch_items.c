@@ -1,12 +1,15 @@
 #include "global.h"
 #include "battle.h"
+#include "battle_ai_script_commands.h"
 #include "battle_anim.h"
 #include "battle_controllers.h"
 #include "event_data.h"
+#include "item.h"
 #include "random.h"
 #include "util.h"
 #include "constants/abilities.h"
 #include "constants/battle_move_effects.h"
+#include "constants/hold_effects.h"
 #include "constants/item_effects.h"
 #include "constants/items.h"
 #include "constants/moves.h"
@@ -18,7 +21,13 @@ static bool8 FindMonWithFlagsAndSuperEffective(u8 flags, u8 moduloPercent);
 static bool8 HasEffectiveDamagingMove(struct BattlePokemon *attacker, u8 attackerId, struct BattlePokemon *defender, u8 defenderId);
 static bool8 ShouldSwitchForBadMatchup(void);
 static bool8 ShouldSwitchToAvoidSlowerKO(void);
+static s32 GetSwitchActionUtility(u8 partyId);
 static bool8 HasUsefulStatusOrSetupMove(void);
+static u32 GetExpectedMoveAccuracy(struct BattlePokemon *attacker, struct BattlePokemon *defender, u16 move, u8 attackerId, u8 defenderId);
+static u32 GetExpectedCriticalHitMultiplier(struct BattlePokemon *attacker, struct BattlePokemon *defender, u16 move, u8 attackerId);
+static u32 GetFollowUpDamage(struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u8 usedMoveSlot);
+static s32 GetNonDamagingMoveHorizonValue(u8 moveSlot, struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u32 likelyIncoming, u32 adverseIncoming);
+static s32 GetShortHorizonMoveValue(u8 moveSlot, struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u32 currentDamage, u32 likelyIncoming, u32 adverseIncoming);
 static void LoadSwitchCandidate(struct BattlePokemon *mon, u8 partyId);
 static void LoadRevealedPlayerReserve(struct BattlePokemon *mon, u8 partyId);
 static void LoadKnownPlayerPokemon(struct BattlePokemon *mon, u8 battlerId);
@@ -26,7 +35,7 @@ static void RememberPlayerBattleKnowledge(u8 battlerId);
 static u32 GetKnownPlayerThreat(u8 battlerId, struct BattlePokemon *defender);
 static u32 GetKnownPlayerPriorityThreat(u8 battlerId, struct BattlePokemon *defender, s8 *priority);
 static u32 GetKnownPlayerThreatForReserve(u8 partyId, struct BattlePokemon *attacker, u8 defenderId);
-static bool8 ShouldUseItem(void);
+static bool8 ShouldUseItem(bool8 commit, s32 *utility);
 static u32 GetExpectedEndOfTurnDamage(struct BattlePokemon *mon, u8 battlerId, bool8 isActive);
 static bool8 IsActiveMonSafeAgainstKnownThreats(void);
 static bool8 ApplySwitchInHazards(struct BattlePokemon *mon);
@@ -36,12 +45,57 @@ static u32 ApplySwitchInAbilityEffects(struct BattlePokemon *switchIn, u8 outgoi
 static u32 GetKnownPlayerThreatWithMon(u8 battlerId, struct BattlePokemon *defender, struct BattlePokemon *attacker);
 static u32 GetKnownPlayerPriorityThreatWithMon(u8 battlerId, struct BattlePokemon *defender, s8 *priority, struct BattlePokemon *attacker);
 static u8 GetKnownPlayerAbility(struct PlayerPartyKnowledge *knowledge, u16 species);
+static void CaptureAIPlanState(void);
+static s32 GetAIPlanTeamDelta(u8 trainerPartyId, u16 trainerHp, u8 playerPartyId, u16 playerHp);
+static s32 GetSharedActionUtility(s32 scriptScore, u32 progressPercent, u32 riskPercent,
+                                  s32 continuationValue, s32 teamValue, bool8 canFaint,
+                                  bool8 noImmediateProgress);
+static u32 GetNextFollowUpDamage(struct BattlePokemon *attacker, struct BattlePokemon *target,
+                                 u8 targetBattler, u8 usedMoveSlot);
 
 struct SwitchSpeedRange
 {
     u32 min;
     u32 max;
 };
+
+struct AI_PlanMon
+{
+    u16 species;
+    u16 hp;
+    u16 maxHP;
+    u16 moves[MAX_MON_MOVES];
+    u16 item;
+    u32 status1;
+    u32 status2;
+    u8 ability;
+    u8 level;
+    u8 statStages[NUM_BATTLE_STATS];
+    bool8 itemKnown;
+    bool8 abilityKnown;
+};
+
+struct AI_PlanState
+{
+    struct AI_PlanMon trainerActive;
+    struct AI_PlanMon opponents[MAX_BATTLERS_COUNT];
+    u16 trainerPartyHp[PARTY_SIZE];
+    u16 trainerPartyMaxHP[PARTY_SIZE];
+    u16 playerPartyHp[PARTY_SIZE];
+    u16 playerPartyMaxHP[PARTY_SIZE];
+    u8 trainerPartyKnown[PARTY_SIZE];
+    u8 playerPartyKnown[PARTY_SIZE];
+    u8 opponentBattlers[MAX_BATTLERS_COUNT];
+    u8 opponentPartyIds[MAX_BATTLERS_COUNT];
+    u8 numOpponents;
+    u8 trainerPartyId;
+    u32 weather;
+    u32 sideStatuses[2];
+    s32 baselineTeamValue;
+    bool8 valid;
+};
+
+static struct AI_PlanState sAIPlanState;
 
 static bool8 ShouldSwitchIfPerishSong(void)
 {
@@ -345,12 +399,14 @@ static bool8 FindMonWithFlagsAndSuperEffective(u8 flags, u8 moduloPercent)
     return FALSE;
 }
 
-static bool8 ShouldSwitch(void)
+static bool8 ShouldSwitch(bool8 *isForced, bool8 *canSwitch)
 {
     u8 battlerIn1, battlerIn2;
     s32 i;
     s32 availableToSwitch;
 
+    *isForced = FALSE;
+    *canSwitch = FALSE;
     if ((gBattleMons[gActiveBattler].status2 & (STATUS2_WRAPPED | STATUS2_ESCAPE_PREVENTION))
      || (gStatuses3[gActiveBattler] & STATUS3_ROOTED)
      || AbilityBattleEffects(ABILITYEFFECT_CHECK_OTHER_SIDE, gActiveBattler, ABILITY_SHADOW_TAG, 0, 0)
@@ -387,11 +443,15 @@ static bool8 ShouldSwitch(void)
     }
     if (!availableToSwitch)
         return FALSE;
+    *canSwitch = TRUE;
     if (ShouldSwitchIfPerishSong()
      || ShouldSwitchIfWonderGuard()
      || FindMonThatAbsorbsOpponentsMove()
      || ShouldSwitchIfNaturalCure())
+    {
+        *isForced = TRUE;
         return TRUE;
+    }
     if (ShouldSwitchToAvoidSlowerKO())
         return TRUE;
     if (AreStatsRaised())
@@ -402,7 +462,10 @@ static bool8 ShouldSwitch(void)
         return FALSE;
     if (FindMonWithFlagsAndSuperEffective(MOVE_RESULT_DOESNT_AFFECT_FOE, 2)
      || FindMonWithFlagsAndSuperEffective(MOVE_RESULT_NOT_VERY_EFFECTIVE, 3))
+    {
+        *isForced = TRUE;
         return TRUE;
+    }
     return FALSE;
 }
 
@@ -412,11 +475,42 @@ void AI_TrySwitchOrUseItem(void)
 
     if (gBattleTypeFlags & BATTLE_TYPE_TRAINER)
     {
-        if (ShouldSwitch())
+        bool8 shouldSwitch;
+        bool8 switchIsForced = FALSE;
+        bool8 canSwitch = FALSE;
+        u8 chosenMove;
+        u8 switchMon = PARTY_SIZE;
+        s32 moveUtility = 0;
+        s32 switchUtility = -1;
+        s32 itemUtility = -1;
+
+        BattleAI_SetupAIData();
+        chosenMove = BattleAI_ChooseMoveOrAction();
+        if (chosenMove < MAX_MON_MOVES)
         {
-            if (*(gBattleStruct->AI_monToSwitchIntoId + (GetBattlerPosition(gActiveBattler) >> 1)) == 6)
+            gBattleResources->ai->plannedMove = chosenMove;
+            gBattleResources->ai->plannedTarget = gBattlerTarget;
+            gBattleResources->ai->plannedMoveValid = TRUE;
+            moveUtility = gBattleResources->ai->score[chosenMove];
+        }
+
+        shouldSwitch = ShouldSwitch(&switchIsForced, &canSwitch);
+        if (canSwitch)
+        {
+            if (shouldSwitch)
+                switchMon = *(gBattleStruct->AI_monToSwitchIntoId + (GetBattlerPosition(gActiveBattler) >> 1));
+            if (switchMon == PARTY_SIZE)
+                switchMon = GetMostSuitableMonToSwitchInto();
+            if (switchMon < PARTY_SIZE)
+                switchUtility = GetSwitchActionUtility(switchMon);
+        }
+
+        if (canSwitch && (switchIsForced || switchUtility > moveUtility))
+        {
+            gBattleResources->ai->plannedMoveValid = FALSE;
+            if (*(gBattleStruct->AI_monToSwitchIntoId + (GetBattlerPosition(gActiveBattler) >> 1)) == PARTY_SIZE)
             {
-                s32 monToSwitchId = GetMostSuitableMonToSwitchInto();
+                s32 monToSwitchId = switchMon;
                 if (monToSwitchId == 6)
                 {
                     if (!(gBattleTypeFlags & BATTLE_TYPE_DOUBLE))
@@ -449,9 +543,15 @@ void AI_TrySwitchOrUseItem(void)
             *(gBattleStruct->monToSwitchIntoId + gActiveBattler) = *(gBattleStruct->AI_monToSwitchIntoId + (GetBattlerPosition(gActiveBattler) >> 1));
             return;
         }
-        else if (ShouldUseItem())
+
+        if (canSwitch)
+            *(gBattleStruct->AI_monToSwitchIntoId + (GetBattlerPosition(gActiveBattler) >> 1)) = PARTY_SIZE;
+
+        if (ShouldUseItem(FALSE, &itemUtility) && itemUtility > moveUtility && itemUtility > switchUtility)
         {
-            return;
+            gBattleResources->ai->plannedMoveValid = FALSE;
+            if (ShouldUseItem(TRUE, NULL))
+                return;
         }
     }
     BtlController_EmitTwoReturnValues(1, B_ACTION_USE_MOVE, (gActiveBattler ^ BIT_SIDE) << 8);
@@ -479,6 +579,101 @@ static void ModulateByTypeEffectiveness(u8 atkType, u8 defType1, u8 defType2, u8
         }
         i += 3;
     }
+}
+
+static u32 GetExpectedMoveAccuracy(struct BattlePokemon *attacker, struct BattlePokemon *defender, u16 move, u8 attackerId, u8 defenderId)
+{
+    static const u16 sAccuracyNumerators[] =
+    {
+        33, 36, 43, 50, 60, 75, 100, 133, 166, 200, 233, 266, 300
+    };
+    static const u16 sAccuracyDenominators[] =
+    {
+        100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100
+    };
+    s32 stage;
+    u32 accuracy;
+    u8 holdEffect;
+    u8 holdEffectParam;
+
+    if (gBattleMoves[move].accuracy == 0
+     || gBattleMoves[move].effect == EFFECT_ALWAYS_HIT
+     || gBattleMoves[move].effect == EFFECT_VITAL_THROW
+     || (WEATHER_HAS_EFFECT && (gBattleWeather & B_WEATHER_RAIN)
+      && gBattleMoves[move].effect == EFFECT_THUNDER)
+     || (defender == &gBattleMons[defenderId]
+      && (gStatuses3[defenderId] & STATUS3_ALWAYS_HITS)
+      && gDisableStructs[defenderId].battlerWithSureHit == attackerId))
+        return 100;
+
+    stage = attacker->statStages[STAT_ACC] + DEFAULT_STAT_STAGE;
+    if (!(defender->status2 & STATUS2_FORESIGHT))
+        stage -= defender->statStages[STAT_EVASION];
+    if (stage < 0)
+        stage = 0;
+    else if (stage >= (s32)ARRAY_COUNT(sAccuracyNumerators))
+        stage = ARRAY_COUNT(sAccuracyNumerators) - 1;
+
+    accuracy = gBattleMoves[move].accuracy;
+    if (WEATHER_HAS_EFFECT && (gBattleWeather & B_WEATHER_SUN)
+     && gBattleMoves[move].effect == EFFECT_THUNDER)
+        accuracy = 50;
+    accuracy = accuracy * sAccuracyNumerators[stage] / sAccuracyDenominators[stage];
+
+    if (attacker->ability == ABILITY_COMPOUND_EYES)
+        accuracy = accuracy * 130 / 100;
+    if (WEATHER_HAS_EFFECT && (gBattleWeather & B_WEATHER_SANDSTORM)
+     && defender->ability == ABILITY_SAND_VEIL)
+        accuracy = accuracy * 80 / 100;
+    if (attacker->ability == ABILITY_HUSTLE
+     && IS_TYPE_PHYSICAL(gBattleMoves[move].type))
+        accuracy = accuracy * 80 / 100;
+
+    holdEffect = ItemId_GetHoldEffect(defender->item);
+    holdEffectParam = ItemId_GetHoldEffectParam(defender->item);
+    if (holdEffect == HOLD_EFFECT_EVASION_UP)
+        accuracy = accuracy * (100 - holdEffectParam) / 100;
+
+    return accuracy > 100 ? 100 : accuracy;
+}
+
+static u32 GetExpectedCriticalHitMultiplier(struct BattlePokemon *attacker, struct BattlePokemon *defender, u16 move, u8 attackerId)
+{
+    static const u8 sCriticalHitDenominators[] = {16, 8, 4, 3, 2};
+    u8 critStage;
+    u8 holdEffect;
+    u8 i;
+
+    if (defender->ability == ABILITY_BATTLE_ARMOR
+     || defender->ability == ABILITY_SHELL_ARMOR
+     || (attacker == &gBattleMons[attackerId]
+      && (gStatuses3[attackerId] & STATUS3_CANT_SCORE_A_CRIT))
+     || (gBattleTypeFlags & (BATTLE_TYPE_OLD_MAN_TUTORIAL | BATTLE_TYPE_POKEDUDE)))
+        return 100;
+
+    critStage = (attacker->status2 & STATUS2_FOCUS_ENERGY) ? 2 : 0;
+    switch (gBattleMoves[move].effect)
+    {
+    case EFFECT_HIGH_CRITICAL:
+    case EFFECT_SKY_ATTACK:
+    case EFFECT_BLAZE_KICK:
+    case EFFECT_POISON_TAIL:
+        ++critStage;
+        break;
+    }
+
+    holdEffect = ItemId_GetHoldEffect(attacker->item);
+    if (holdEffect == HOLD_EFFECT_SCOPE_LENS)
+        ++critStage;
+    else if ((holdEffect == HOLD_EFFECT_LUCKY_PUNCH && attacker->species == SPECIES_CHANSEY)
+          || (holdEffect == HOLD_EFFECT_STICK && attacker->species == SPECIES_FARFETCHD))
+        ++critStage;
+
+    if (critStage >= ARRAY_COUNT(sCriticalHitDenominators))
+        critStage = ARRAY_COUNT(sCriticalHitDenominators) - 1;
+
+    i = sCriticalHitDenominators[critStage];
+    return 100 + 100 / i;
 }
 
 static u32 GetSwitchMoveDamage(struct BattlePokemon *attacker, struct BattlePokemon *defender, u16 move, u16 powerOverride, u8 attackerId, u8 defenderId)
@@ -519,8 +714,10 @@ static u32 GetSwitchMoveDamage(struct BattlePokemon *attacker, struct BattlePoke
             damage = damage * 15 / 10;
         ModulateByTypeEffectiveness(gBattleMoves[move].type, defender->type1, defender->type2, &typeMultiplier);
         damage = damage * typeMultiplier / 10;
-        if (powerOverride == 0 && gBattleMoves[move].accuracy != 0)
-            damage = damage * gBattleMoves[move].accuracy / 100;
+        damage = damage * GetExpectedMoveAccuracy(attacker, defender, move, attackerId, defenderId) / 100;
+        damage = damage * GetExpectedCriticalHitMultiplier(attacker, defender, move, attackerId) / 100;
+        // Approximate Gen III's uniform 85-100% damage roll by its mean.
+        damage = damage * 925 / 1000;
     }
 
     gCurrentMove = currentMove;
@@ -1278,6 +1475,12 @@ static void RememberPlayerBattleKnowledge(u8 battlerId)
 
     knowledge = &gBattleResources->battleHistory->playerParty[partyId];
     knowledge->revealed = TRUE;
+    knowledge->species = gBattleMons[battlerId].species;
+    knowledge->level = gBattleMons[battlerId].level;
+    knowledge->hp = gBattleMons[battlerId].hp;
+    knowledge->maxHP = gBattleMons[battlerId].maxHP;
+    knowledge->status = gBattleMons[battlerId].status1;
+    knowledge->hpKnown = TRUE;
     if (!knowledge->abilityKnown
      && (gSpeciesInfo[gBattleMons[battlerId].species].abilities[1] == ABILITY_NONE
       || gSpeciesInfo[gBattleMons[battlerId].species].abilities[1]
@@ -1303,6 +1506,193 @@ static void RememberPlayerBattleKnowledge(u8 battlerId)
 
     if (knowledge->itemKnown && knowledge->item != gBattleMons[battlerId].item)
         knowledge->item = gBattleMons[battlerId].item;
+}
+
+static s32 GetAIPlanTeamValue(u8 trainerPartyId, u16 trainerHp,
+                              u8 playerPartyId, u16 playerHp)
+{
+    s32 value = 0;
+    u8 i;
+
+    for (i = 0; i < PARTY_SIZE; ++i)
+    {
+        u16 hp;
+
+        if (sAIPlanState.trainerPartyKnown[i])
+        {
+            hp = i == trainerPartyId ? trainerHp : sAIPlanState.trainerPartyHp[i];
+            if (hp != 0)
+            {
+                value += 8;
+                if (sAIPlanState.trainerPartyMaxHP[i] != 0)
+                    value += hp * 8 / sAIPlanState.trainerPartyMaxHP[i];
+            }
+        }
+
+        if (sAIPlanState.playerPartyKnown[i])
+        {
+            hp = i == playerPartyId ? playerHp : sAIPlanState.playerPartyHp[i];
+            if (hp != 0)
+            {
+                value -= 8;
+                if (sAIPlanState.playerPartyMaxHP[i] != 0)
+                    value -= hp * 8 / sAIPlanState.playerPartyMaxHP[i];
+            }
+        }
+    }
+
+    return value;
+}
+
+static void CaptureAIPlanState(void)
+{
+    u8 i;
+
+    sAIPlanState.valid = FALSE;
+    sAIPlanState.numOpponents = 0;
+    sAIPlanState.trainerPartyId = gBattleStruct->battlerPartyIndexes[gActiveBattler];
+    sAIPlanState.weather = gBattleWeather;
+    sAIPlanState.sideStatuses[B_SIDE_PLAYER] = gSideStatuses[B_SIDE_PLAYER];
+    sAIPlanState.sideStatuses[B_SIDE_OPPONENT] = gSideStatuses[B_SIDE_OPPONENT];
+
+    sAIPlanState.trainerActive.species = gBattleMons[gActiveBattler].species;
+    sAIPlanState.trainerActive.hp = gBattleMons[gActiveBattler].hp;
+    sAIPlanState.trainerActive.maxHP = gBattleMons[gActiveBattler].maxHP;
+    sAIPlanState.trainerActive.item = gBattleMons[gActiveBattler].item;
+    sAIPlanState.trainerActive.ability = gBattleMons[gActiveBattler].ability;
+    sAIPlanState.trainerActive.itemKnown = TRUE;
+    sAIPlanState.trainerActive.abilityKnown = TRUE;
+    sAIPlanState.trainerActive.level = gBattleMons[gActiveBattler].level;
+    sAIPlanState.trainerActive.status1 = gBattleMons[gActiveBattler].status1;
+    sAIPlanState.trainerActive.status2 = gBattleMons[gActiveBattler].status2;
+    for (i = 0; i < MAX_MON_MOVES; ++i)
+        sAIPlanState.trainerActive.moves[i] = gBattleMons[gActiveBattler].moves[i];
+    for (i = 0; i < NUM_BATTLE_STATS; ++i)
+        sAIPlanState.trainerActive.statStages[i] = gBattleMons[gActiveBattler].statStages[i];
+
+    for (i = 0; i < PARTY_SIZE; ++i)
+    {
+        u16 species = GetMonData(&gEnemyParty[i], MON_DATA_SPECIES_OR_EGG);
+        struct PlayerPartyKnowledge *knowledge =
+            &gBattleResources->battleHistory->playerParty[i];
+
+        sAIPlanState.trainerPartyKnown[i] =
+            species != SPECIES_NONE && species != SPECIES_EGG;
+        sAIPlanState.trainerPartyHp[i] = GetMonData(&gEnemyParty[i], MON_DATA_HP);
+        sAIPlanState.trainerPartyMaxHP[i] = GetMonData(&gEnemyParty[i], MON_DATA_MAX_HP);
+        sAIPlanState.playerPartyKnown[i] = knowledge->revealed && knowledge->hpKnown;
+        sAIPlanState.playerPartyHp[i] = knowledge->hp;
+        sAIPlanState.playerPartyMaxHP[i] = knowledge->maxHP;
+    }
+
+    for (i = 0; i < MAX_BATTLERS_COUNT; ++i)
+    {
+        u8 partyId;
+        struct BattlePokemon knownMon;
+        struct PlayerPartyKnowledge *knowledge;
+        u8 j;
+
+        if (GetBattlerSide(i) == GetBattlerSide(gActiveBattler)
+         || (gAbsentBattlerFlags & gBitTable[i]))
+            continue;
+
+        RememberPlayerBattleKnowledge(i);
+        partyId = gBattleStruct->battlerPartyIndexes[i];
+        if (partyId < PARTY_SIZE)
+        {
+            struct PlayerPartyKnowledge *partyKnowledge =
+                &gBattleResources->battleHistory->playerParty[partyId];
+
+            sAIPlanState.playerPartyKnown[partyId] =
+                partyKnowledge->revealed && partyKnowledge->hpKnown;
+            sAIPlanState.playerPartyHp[partyId] = partyKnowledge->hp;
+            sAIPlanState.playerPartyMaxHP[partyId] = partyKnowledge->maxHP;
+        }
+        LoadKnownPlayerPokemon(&knownMon, i);
+        sAIPlanState.opponentBattlers[sAIPlanState.numOpponents] = i;
+        sAIPlanState.opponentPartyIds[sAIPlanState.numOpponents] = partyId;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].species = knownMon.species;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].hp = knownMon.hp;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].maxHP = knownMon.maxHP;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].item = knownMon.item;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].ability = knownMon.ability;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].level = knownMon.level;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].status1 = knownMon.status1;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].status2 = knownMon.status2;
+        for (j = 0; j < NUM_BATTLE_STATS; ++j)
+            sAIPlanState.opponents[sAIPlanState.numOpponents].statStages[j] =
+                knownMon.statStages[j];
+        sAIPlanState.opponents[sAIPlanState.numOpponents].itemKnown = FALSE;
+        sAIPlanState.opponents[sAIPlanState.numOpponents].abilityKnown = FALSE;
+        for (j = 0; j < MAX_MON_MOVES; ++j)
+            sAIPlanState.opponents[sAIPlanState.numOpponents].moves[j] = MOVE_NONE;
+        if (partyId < PARTY_SIZE)
+        {
+            knowledge = &gBattleResources->battleHistory->playerParty[partyId];
+            sAIPlanState.opponents[sAIPlanState.numOpponents].itemKnown =
+                knowledge->itemKnown;
+            sAIPlanState.opponents[sAIPlanState.numOpponents].abilityKnown =
+                knowledge->abilityKnown;
+            for (j = 0; j < MAX_MON_MOVES; ++j)
+                sAIPlanState.opponents[sAIPlanState.numOpponents].moves[j] =
+                    knowledge->moves[j];
+        }
+        ++sAIPlanState.numOpponents;
+    }
+
+    sAIPlanState.baselineTeamValue =
+        GetAIPlanTeamValue(sAIPlanState.trainerPartyId,
+                           gBattleMons[gActiveBattler].hp,
+                           sAIPlanState.numOpponents == 0 ? PARTY_SIZE
+                               : sAIPlanState.opponentPartyIds[0],
+                           sAIPlanState.numOpponents == 0 ? 0
+                               : gBattleMons[sAIPlanState.opponentBattlers[0]].hp);
+    sAIPlanState.valid = TRUE;
+}
+
+static s32 GetAIPlanTeamDelta(u8 trainerPartyId, u16 trainerHp,
+                              u8 playerPartyId, u16 playerHp)
+{
+    if (!sAIPlanState.valid)
+        return 0;
+    return GetAIPlanTeamValue(trainerPartyId, trainerHp, playerPartyId, playerHp)
+         - sAIPlanState.baselineTeamValue;
+}
+
+static s32 GetSharedActionUtility(s32 scriptScore, u32 progressPercent, u32 riskPercent,
+                                  s32 continuationValue, s32 teamValue, bool8 canFaint,
+                                  bool8 noImmediateProgress)
+{
+    s32 utility = 55 + (scriptScore - 100) / 2 + progressPercent / 3
+                + continuationValue + teamValue;
+
+    if (canFaint)
+        utility += 25;
+    else
+        utility -= riskPercent / 4;
+    if (noImmediateProgress)
+        utility -= riskPercent / 5;
+
+    if (utility < 1)
+        return 1;
+    if (utility > 127)
+        return 127;
+    return utility;
+}
+
+static u32 GetNextFollowUpDamage(struct BattlePokemon *attacker, struct BattlePokemon *target,
+                                 u8 targetBattler, u8 usedMoveSlot)
+{
+    struct BattlePokemon nextAttacker = *attacker;
+    struct BattlePokemon nextTarget = *target;
+    u32 incoming = GetKnownPlayerThreat(targetBattler, &nextAttacker);
+
+    if (incoming >= nextAttacker.hp)
+        return 0;
+    nextAttacker.hp -= incoming;
+    if (nextTarget.hp == 0)
+        return 0;
+    return GetFollowUpDamage(&nextAttacker, &nextTarget, targetBattler, usedMoveSlot);
 }
 
 static u8 GetKnownPlayerAbility(struct PlayerPartyKnowledge *knowledge, u16 species)
@@ -1543,6 +1933,123 @@ u8 GetMostSuitableMonToSwitchInto(void)
     }
 
     return bestMonId;
+}
+
+static s32 GetSwitchActionUtility(u8 partyId)
+{
+    struct BattlePokemon candidate;
+    struct BattlePokemon opponentMons[2];
+    struct BattlePokemon *positions[2];
+    u8 opposingBattlers[MAX_BATTLERS_COUNT];
+    u8 numOpponents = 0;
+    u8 i, j;
+    u32 originalWeather;
+    u8 outgoingAbility;
+    u32 entryDamage;
+    u32 candidateIncoming = 0;
+    u32 candidateEndOfTurnDamage;
+    u16 candidateTerminalHp;
+    s32 teamValue;
+    s32 utility;
+    s32 positionScore[2] = {0, 0};
+
+    if (partyId >= PARTY_SIZE)
+        return -1;
+
+    LoadSwitchCandidate(&candidate, partyId);
+    if (!ApplySwitchInHazards(&candidate))
+        return 1;
+    entryDamage = GetMonData(&gEnemyParty[partyId], MON_DATA_HP) - candidate.hp;
+
+    for (i = 0; i < MAX_BATTLERS_COUNT; ++i)
+    {
+        if (GetBattlerSide(i) != GetBattlerSide(gActiveBattler)
+         && !(gAbsentBattlerFlags & gBitTable[i]))
+        {
+            RememberPlayerBattleKnowledge(i);
+            opposingBattlers[numOpponents++] = i;
+        }
+    }
+    if (numOpponents == 0)
+        return 1;
+
+    positions[0] = &gBattleMons[gActiveBattler];
+    positions[1] = &candidate;
+    originalWeather = ApplySwitchInAbilityEffects(&candidate, gActiveBattler,
+                                                  opposingBattlers, numOpponents,
+                                                  &outgoingAbility);
+
+    for (j = 0; j < numOpponents; ++j)
+    {
+        u8 opponent = opposingBattlers[j];
+        u8 moveSlot;
+        u32 opponentMaxHP;
+
+        LoadKnownPlayerPokemon(&opponentMons[0], opponent);
+        opponentMons[1] = opponentMons[0];
+        ApplySwitchInIntimidate(&candidate, &opponentMons[1], opponent);
+        opponentMaxHP = opponentMons[0].maxHP;
+
+        for (i = 0; i < 2; ++i)
+        {
+            struct BattlePokemon *attacker = &opponentMons[i];
+            u32 bestDamage = 0;
+            u32 threat;
+            u32 priorityThreat;
+            s8 priority;
+
+            for (moveSlot = 0; moveSlot < MAX_MON_MOVES; ++moveSlot)
+            {
+                u16 move = positions[i]->moves[moveSlot];
+                u32 damage;
+
+                if (move == MOVE_NONE || positions[i]->pp[moveSlot] == 0
+                 || move >= MOVES_COUNT || gBattleMoves[move].power == 0)
+                    continue;
+                damage = GetSwitchMoveDamage(positions[i], attacker, move, 0,
+                                             gActiveBattler, opponent);
+                if (damage > bestDamage)
+                    bestDamage = damage;
+            }
+            if (bestDamage > opponentMons[i].hp)
+                bestDamage = opponentMons[i].hp;
+            if (opponentMaxHP != 0)
+                positionScore[i] += bestDamage * 100 / opponentMaxHP;
+
+            threat = GetKnownPlayerThreatWithMon(opponent, positions[i], attacker);
+            priorityThreat = GetKnownPlayerPriorityThreatWithMon(opponent, positions[i],
+                                                                  &priority, attacker);
+            if (priorityThreat > threat)
+                threat = priorityThreat;
+            if (positions[i]->maxHP != 0)
+                positionScore[i] -= threat * 100 / positions[i]->maxHP;
+            if (i == 1)
+                candidateIncoming += threat;
+        }
+    }
+
+    positionScore[0] -= GetExpectedEndOfTurnDamage(positions[0], gActiveBattler, TRUE)
+                      * 100 / positions[0]->maxHP;
+    candidateEndOfTurnDamage = GetExpectedEndOfTurnDamage(positions[1], gActiveBattler, FALSE);
+    positionScore[1] -= (entryDamage + candidateEndOfTurnDamage)
+                      * 100 / positions[1]->maxHP;
+
+    gBattleWeather = originalWeather;
+    gBattleMons[gActiveBattler].ability = outgoingAbility;
+
+    if (candidateIncoming + candidateEndOfTurnDamage >= candidate.hp)
+        candidateTerminalHp = 0;
+    else
+        candidateTerminalHp = candidate.hp - candidateIncoming - candidateEndOfTurnDamage;
+    teamValue = GetAIPlanTeamDelta(partyId, candidateTerminalHp, PARTY_SIZE, 0);
+    utility = GetSharedActionUtility(80, 0, 0,
+                                     (positionScore[1] - positionScore[0]) / 2,
+                                     teamValue, FALSE, TRUE);
+    if (AreStatsRaised())
+        utility -= 12;
+    if (utility < 1)
+        utility = 1;
+    return utility;
 }
 
 static u32 GetKnownPlayerThreat(u8 battlerId, struct BattlePokemon *defender)
@@ -1917,28 +2424,80 @@ void AI_ScoreMovesByOutcome(void)
 {
     struct BattlePokemon *attacker;
     struct BattlePokemon *target;
+    struct SwitchSpeedRange opponentSpeed[MAX_BATTLERS_COUNT];
+    u8 opposingBattlers[MAX_BATTLERS_COUNT];
+    s8 opponentPriority[MAX_BATTLERS_COUNT];
+    u32 opponentThreat[MAX_BATTLERS_COUNT];
+    u8 numOpponents = 0;
     u32 incomingThreat;
     u32 incomingPercent;
+    struct SwitchSpeedRange attackerSpeed;
     u8 targetBattler = gBattlerTarget;
-    u8 i;
+    u8 trainerPartyId;
+    u8 playerPartyId;
+    u8 i, battlerId;
 
     if (!(gBattleTypeFlags & BATTLE_TYPE_TRAINER)
-     || (gBattleTypeFlags & BATTLE_TYPE_DOUBLE)
-     || GetBattlerSide(targetBattler) != B_SIDE_PLAYER
+     || GetBattlerSide(targetBattler) == GetBattlerSide(gActiveBattler)
      || (gAbsentBattlerFlags & gBitTable[targetBattler]))
         return;
 
+    CaptureAIPlanState();
     attacker = &gBattleMons[gActiveBattler];
     target = &gBattleMons[targetBattler];
-    if (attacker->maxHP == 0 || target->maxHP == 0)
+    if (attacker->maxHP == 0 || target->maxHP == 0 || attacker->hp == 0)
+        return;
+    trainerPartyId = gBattleStruct->battlerPartyIndexes[gActiveBattler];
+    playerPartyId = gBattleStruct->battlerPartyIndexes[targetBattler];
+    attackerSpeed = GetSwitchSpeedRange(attacker, gActiveBattler, FALSE);
+
+    incomingThreat = 0;
+    for (battlerId = 0; battlerId < MAX_BATTLERS_COUNT; ++battlerId)
+    {
+        struct BattlePokemon opponentMon;
+        u32 threat;
+        u32 priorityThreat;
+        s8 priority;
+        u8 partyId;
+        u8 knownMoves = 0;
+        u8 moveSlot;
+
+        if (GetBattlerSide(battlerId) == GetBattlerSide(gActiveBattler)
+         || (gAbsentBattlerFlags & gBitTable[battlerId]))
+            continue;
+
+        opposingBattlers[numOpponents] = battlerId;
+        RememberPlayerBattleKnowledge(battlerId);
+        LoadKnownPlayerPokemon(&opponentMon, battlerId);
+        opponentSpeed[numOpponents] = GetSwitchSpeedRange(&opponentMon, battlerId, TRUE);
+        priorityThreat = GetKnownPlayerPriorityThreat(battlerId, attacker, &priority);
+        partyId = gBattleStruct->battlerPartyIndexes[battlerId];
+        if (partyId < PARTY_SIZE)
+        {
+            struct PlayerPartyKnowledge *knowledge = &gBattleResources->battleHistory->playerParty[partyId];
+
+            for (moveSlot = 0; moveSlot < MAX_MON_MOVES; ++moveSlot)
+            {
+                if (knowledge->moves[moveSlot] != MOVE_NONE)
+                    ++knownMoves;
+            }
+        }
+        if (knownMoves < MAX_MON_MOVES && priority <= 0)
+            priority = 1;
+        opponentPriority[numOpponents] = priority;
+
+        threat = GetKnownPlayerThreat(battlerId, attacker);
+        if (priorityThreat > threat)
+            threat = priorityThreat;
+        opponentThreat[numOpponents] = threat;
+        incomingThreat += threat;
+        if (incomingThreat >= attacker->hp)
+            incomingThreat = attacker->hp;
+        ++numOpponents;
+    }
+    if (numOpponents == 0)
         return;
 
-    incomingThreat = GetKnownPlayerThreat(targetBattler, attacker);
-    {
-        u32 priorityThreat = GetKnownPlayerPriorityThreat(targetBattler, attacker, NULL);
-        if (priorityThreat > incomingThreat)
-            incomingThreat = priorityThreat;
-    }
     incomingPercent = incomingThreat * 100 / attacker->maxHP;
     if (incomingPercent > 100)
         incomingPercent = 100;
@@ -1947,32 +2506,123 @@ void AI_ScoreMovesByOutcome(void)
     {
         u16 move = attacker->moves[i];
         s32 score = gBattleResources->ai->score[i];
-        u32 damage = 0;
+        u32 totalDamage = 0;
         u32 damagePercent = 0;
+        u32 moveIncomingThreat = 0;
+        u32 moveIncomingPercent;
+        u32 damageToTarget = 0;
+        bool8 canFaintTarget = FALSE;
+        bool8 canFaintOpponent[MAX_BATTLERS_COUNT] = {FALSE};
+        bool8 hitsAllOpponents;
+        s32 continuationValue = 0;
+        s32 teamValue = 0;
+        u8 j;
 
         if (!IsUsableSwitchAwareMove(i))
             continue;
 
+        hitsAllOpponents = gBattleMoves[move].target & (MOVE_TARGET_BOTH | MOVE_TARGET_FOES_AND_ALLY);
         if (gBattleMoves[move].power != 0)
         {
-            damage = GetSwitchMoveDamage(attacker, target, move, 0,
-                                         gActiveBattler, targetBattler);
-            damagePercent = damage * 100 / target->maxHP;
+            for (j = 0; j < numOpponents; ++j)
+            {
+                u8 opponent = opposingBattlers[j];
+                struct BattlePokemon *opponentMon = &gBattleMons[opponent];
+                u32 damage;
+
+                if (!hitsAllOpponents && opponent != targetBattler)
+                    continue;
+                if (opponentMon->maxHP == 0)
+                    continue;
+
+                damage = GetSwitchMoveDamage(attacker, opponentMon, move, 0,
+                                             gActiveBattler, opponent);
+                totalDamage += damage;
+                damagePercent += damage * 100 / opponentMon->maxHP;
+                if (opponent == targetBattler)
+                    damageToTarget = damage;
+                if (damage >= opponentMon->hp && damage != 0)
+                {
+                    canFaintTarget = TRUE;
+                    canFaintOpponent[j] = TRUE;
+                }
+            }
+
+            if ((gBattleMoves[move].target & MOVE_TARGET_FOES_AND_ALLY)
+             && (gBattleTypeFlags & BATTLE_TYPE_DOUBLE))
+            {
+                u8 partner = GetBattlerAtPosition(GetBattlerPosition(gActiveBattler) ^ BIT_FLANK);
+
+                if (!(gAbsentBattlerFlags & gBitTable[partner])
+                 && gBattleMons[partner].maxHP != 0)
+                {
+                    u32 allyDamage = GetSwitchMoveDamage(attacker, &gBattleMons[partner], move, 0,
+                                                         gActiveBattler, partner);
+                    u32 allyDamagePercent = allyDamage * 100 / gBattleMons[partner].maxHP;
+
+                    damagePercent = damagePercent > allyDamagePercent
+                                  ? damagePercent - allyDamagePercent
+                                  : 0;
+                    totalDamage = totalDamage > allyDamage ? totalDamage - allyDamage : 0;
+                }
+            }
+
             if (damagePercent > 100)
                 damagePercent = 100;
         }
 
-        score = 55 + (score - 100) / 2 + damagePercent / 3;
-        if (damage >= target->hp && damage != 0)
+        for (j = 0; j < numOpponents; ++j)
         {
-            score += 25;
+            bool8 canActBeforeFainting;
+
+            canActBeforeFainting = gBattleMoves[move].priority > opponentPriority[j]
+                                || (gBattleMoves[move].priority == opponentPriority[j]
+                                 && attackerSpeed.min > opponentSpeed[j].max);
+            if (!canFaintOpponent[j] || !canActBeforeFainting)
+                moveIncomingThreat += opponentThreat[j];
+            if (moveIncomingThreat >= attacker->hp)
+            {
+                moveIncomingThreat = attacker->hp;
+                break;
+            }
         }
-        else
+        moveIncomingPercent = moveIncomingThreat * 100 / attacker->maxHP;
+        if (moveIncomingPercent > 100)
+            moveIncomingPercent = 100;
+
+        if (!(gBattleTypeFlags & BATTLE_TYPE_DOUBLE) && gBattleMoves[move].power != 0)
+            continuationValue = GetShortHorizonMoveValue(i, attacker, target, targetBattler,
+                                                         totalDamage, moveIncomingThreat,
+                                                         incomingThreat);
+        else if (!(gBattleTypeFlags & BATTLE_TYPE_DOUBLE))
+            continuationValue = GetNonDamagingMoveHorizonValue(i, attacker, target, targetBattler,
+                                                               moveIncomingThreat, incomingThreat);
+
+        if (!(gBattleTypeFlags & BATTLE_TYPE_DOUBLE)
+         && trainerPartyId < PARTY_SIZE && playerPartyId < PARTY_SIZE)
         {
-            score -= incomingPercent / 4;
-            if (damage == 0)
-                score -= incomingPercent / 5;
+            u32 accuracy = gBattleMoves[move].power == 0 ? 100
+                         : GetExpectedMoveAccuracy(attacker, target, move,
+                                                   gActiveBattler, targetBattler);
+            u32 adverseDamage = accuracy < 100 ? 0 : damageToTarget * 85 / 92;
+            u16 likelyTrainerHp = moveIncomingThreat >= attacker->hp
+                               ? 0 : attacker->hp - moveIncomingThreat;
+            u16 adverseTrainerHp = incomingThreat >= attacker->hp
+                                ? 0 : attacker->hp - incomingThreat;
+            u16 likelyPlayerHp = damageToTarget >= target->hp
+                               ? 0 : target->hp - damageToTarget;
+            u16 adversePlayerHp = adverseDamage >= target->hp
+                                ? 0 : target->hp - adverseDamage;
+            s32 likelyTeamValue = GetAIPlanTeamDelta(trainerPartyId, likelyTrainerHp,
+                                                     playerPartyId, likelyPlayerHp);
+            s32 adverseTeamValue = GetAIPlanTeamDelta(trainerPartyId, adverseTrainerHp,
+                                                      playerPartyId, adversePlayerHp);
+
+            teamValue = (likelyTeamValue * 3 + adverseTeamValue) / 4;
         }
+        score = GetSharedActionUtility(score, damagePercent, moveIncomingPercent,
+                                       continuationValue, teamValue, canFaintTarget,
+                                       totalDamage == 0);
 
         if (gBattleMoves[move].effect == EFFECT_PROTECT)
         {
@@ -2001,13 +2651,391 @@ void AI_ScoreMovesByOutcome(void)
     }
 }
 
+static s32 GetNonDamagingMoveHorizonValue(u8 moveSlot, struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u32 likelyIncoming, u32 adverseIncoming)
+{
+    struct BattlePokemon projectedAttacker = *attacker;
+    u16 move = attacker->moves[moveSlot];
+    u8 stat = NUM_BATTLE_STATS;
+    u8 stages = 0;
+    u32 currentBestDamage = 0;
+    u32 projectedBestDamage = 0;
+    u32 currentProjectedIncoming = 0;
+    u32 projectedIncoming = 0;
+    u32 healing = 0;
+    u8 i;
+
+    switch (gBattleMoves[move].effect)
+    {
+    case EFFECT_ATTACK_UP:
+        stat = STAT_ATK;
+        stages = 1;
+        break;
+    case EFFECT_ATTACK_UP_2:
+        stat = STAT_ATK;
+        stages = 2;
+        break;
+    case EFFECT_DEFENSE_UP:
+        stat = STAT_DEF;
+        stages = 1;
+        break;
+    case EFFECT_DEFENSE_UP_2:
+        stat = STAT_DEF;
+        stages = 2;
+        break;
+    case EFFECT_SPEED_UP:
+        stat = STAT_SPEED;
+        stages = 1;
+        break;
+    case EFFECT_SPEED_UP_2:
+        stat = STAT_SPEED;
+        stages = 2;
+        break;
+    case EFFECT_SPECIAL_ATTACK_UP:
+        stat = STAT_SPATK;
+        stages = 1;
+        break;
+    case EFFECT_SPECIAL_ATTACK_UP_2:
+        stat = STAT_SPATK;
+        stages = 2;
+        break;
+    case EFFECT_SPECIAL_DEFENSE_UP:
+        stat = STAT_SPDEF;
+        stages = 1;
+        break;
+    case EFFECT_SPECIAL_DEFENSE_UP_2:
+        stat = STAT_SPDEF;
+        stages = 2;
+        break;
+    case EFFECT_EVASION_UP:
+        stat = STAT_EVASION;
+        stages = 1;
+        break;
+    case EFFECT_EVASION_UP_2:
+        stat = STAT_EVASION;
+        stages = 2;
+        break;
+    case EFFECT_ACCURACY_UP:
+        stat = STAT_ACC;
+        stages = 1;
+        break;
+    case EFFECT_ACCURACY_UP_2:
+        stat = STAT_ACC;
+        stages = 2;
+        break;
+    case EFFECT_BELLY_DRUM:
+        if (attacker->hp <= attacker->maxHP / 2)
+            return -20;
+        projectedAttacker.hp -= attacker->maxHP / 2;
+        projectedAttacker.statStages[STAT_ATK] = MAX_STAT_STAGE;
+        break;
+    case EFFECT_FOCUS_ENERGY:
+        if (attacker->status2 & STATUS2_FOCUS_ENERGY)
+            return -10;
+        projectedAttacker.status2 |= STATUS2_FOCUS_ENERGY;
+        break;
+    case EFFECT_REFLECT:
+        if (gSideStatuses[GetBattlerSide(gActiveBattler)] & SIDE_STATUS_REFLECT)
+            return -10;
+        if (attacker->maxHP == 0 || likelyIncoming == 0)
+            return -8;
+        return 5 + likelyIncoming * 100 / attacker->maxHP / 8;
+    case EFFECT_LIGHT_SCREEN:
+        if (gSideStatuses[GetBattlerSide(gActiveBattler)] & SIDE_STATUS_LIGHTSCREEN)
+            return -10;
+        if (attacker->maxHP == 0 || likelyIncoming == 0)
+            return -8;
+        return 5 + likelyIncoming * 100 / attacker->maxHP / 8;
+    case EFFECT_SPIKES:
+        if (gSideStatuses[GetBattlerSide(targetBattler)] & SIDE_STATUS_SPIKES)
+            return -10;
+        return 10;
+    case EFFECT_SUBSTITUTE:
+        if ((attacker->status2 & STATUS2_SUBSTITUTE)
+         || attacker->hp <= attacker->maxHP / 4 || attacker->maxHP == 0)
+            return -10;
+        if (likelyIncoming == 0)
+            return -8;
+        return 5 + (likelyIncoming < attacker->maxHP / 4
+                  ? likelyIncoming : attacker->maxHP / 4) * 100
+                   / attacker->maxHP / 3;
+    case EFFECT_RESTORE_HP:
+    case EFFECT_SOFTBOILED:
+        healing = attacker->maxHP / 2;
+        break;
+    case EFFECT_MORNING_SUN:
+    case EFFECT_SYNTHESIS:
+    case EFFECT_MOONLIGHT:
+        if (gBattleWeather & B_WEATHER_SUN)
+            healing = attacker->maxHP * 2 / 3;
+        else if (gBattleWeather & (B_WEATHER_RAIN | B_WEATHER_SANDSTORM | B_WEATHER_HAIL))
+            healing = attacker->maxHP / 4;
+        else
+            healing = attacker->maxHP / 2;
+        break;
+    case EFFECT_REST:
+        healing = attacker->maxHP - attacker->hp;
+        break;
+    case EFFECT_SWALLOW:
+        if (gDisableStructs[gActiveBattler].stockpileCounter == 1)
+            healing = attacker->maxHP / 4;
+        else if (gDisableStructs[gActiveBattler].stockpileCounter == 2)
+            healing = attacker->maxHP / 2;
+        else if (gDisableStructs[gActiveBattler].stockpileCounter >= 3)
+            healing = attacker->maxHP;
+        break;
+    default:
+        return 0;
+    }
+
+    if (stat < NUM_BATTLE_STATS)
+    {
+        if (projectedAttacker.statStages[stat] >= MAX_STAT_STAGE)
+            return -10;
+        projectedAttacker.statStages[stat] += stages;
+        if (projectedAttacker.statStages[stat] > MAX_STAT_STAGE)
+            projectedAttacker.statStages[stat] = MAX_STAT_STAGE;
+    }
+
+    if (healing != 0)
+    {
+        u32 missingHp = attacker->maxHP - attacker->hp;
+        u32 healValue;
+
+        if (healing > missingHp)
+            healing = missingHp;
+        if (healing == 0 || attacker->maxHP == 0)
+            return -10;
+        healValue = healing * 100 / attacker->maxHP / 3;
+        if (likelyIncoming >= attacker->hp)
+        {
+            if (healing > likelyIncoming - attacker->hp)
+                healValue += 20;
+            else
+                healValue -= healValue > 25 ? 25 : healValue;
+        }
+        if (gBattleMoves[move].effect == EFFECT_REST && attacker->status1 == 0)
+            healValue = healValue > 8 ? healValue - 8 : 0;
+        if (gBattleMoves[move].effect == EFFECT_REST && attacker->status1 != 0)
+            healValue += 10;
+        return healValue;
+    }
+
+    for (i = 0; i < MAX_MON_MOVES; ++i)
+    {
+        u16 projectedMove = attacker->moves[i];
+        u32 currentDamage;
+        u32 projectedDamage;
+
+        if (projectedMove == MOVE_NONE || projectedMove >= MOVES_COUNT
+         || attacker->pp[i] == 0 || gBattleMoves[projectedMove].power == 0
+         || gDisableStructs[gActiveBattler].disabledMove == projectedMove
+         || (gDisableStructs[gActiveBattler].encoredMove != MOVE_NONE
+          && gDisableStructs[gActiveBattler].encoredMove != projectedMove))
+            continue;
+
+        currentDamage = GetSwitchMoveDamage(attacker, target, projectedMove, 0,
+                                            gActiveBattler, targetBattler);
+        projectedDamage = GetSwitchMoveDamage(&projectedAttacker, target, projectedMove, 0,
+                                              gActiveBattler, targetBattler);
+        if (currentDamage > currentBestDamage)
+            currentBestDamage = currentDamage;
+        if (projectedDamage > projectedBestDamage)
+            projectedBestDamage = projectedDamage;
+    }
+
+    for (i = 0; i < MAX_BATTLERS_COUNT; ++i)
+    {
+        struct BattlePokemon opponent;
+
+        if (GetBattlerSide(i) == GetBattlerSide(gActiveBattler)
+         || (gAbsentBattlerFlags & gBitTable[i]))
+            continue;
+        RememberPlayerBattleKnowledge(i);
+        LoadKnownPlayerPokemon(&opponent, i);
+        currentProjectedIncoming += GetKnownPlayerThreatWithMon(i, attacker, &opponent);
+        projectedIncoming += GetKnownPlayerThreatWithMon(i, &projectedAttacker, &opponent);
+    }
+
+    {
+        u32 survivalPercent = projectedAttacker.hp == 0 ? 0
+                           : (projectedAttacker.hp - (likelyIncoming < projectedAttacker.hp
+                              ? likelyIncoming : projectedAttacker.hp))
+                             * 100 / projectedAttacker.hp;
+        u32 adverseSurvivalPercent = projectedAttacker.hp == 0 ? 0
+                                   : (projectedAttacker.hp - (adverseIncoming < projectedAttacker.hp
+                                      ? adverseIncoming : projectedAttacker.hp))
+                                     * 100 / projectedAttacker.hp;
+        u32 expectedSurvivalPercent = (survivalPercent * 3 + adverseSurvivalPercent) / 4;
+        s32 offensiveValue = 0;
+        s32 defensiveValue = 0;
+        s32 secondTurnValue = 0;
+
+        if (target->maxHP != 0 && projectedBestDamage > currentBestDamage)
+            offensiveValue = (projectedBestDamage - currentBestDamage) * 100 / target->maxHP / 3;
+        if (attacker->maxHP != 0 && currentProjectedIncoming > projectedIncoming)
+            defensiveValue = (currentProjectedIncoming - projectedIncoming) * 100 / attacker->maxHP / 3;
+
+        if (target->maxHP != 0 && expectedSurvivalPercent != 0)
+        {
+            struct BattlePokemon boostedAttacker = projectedAttacker;
+            struct BattlePokemon currentAttacker = *attacker;
+            struct BattlePokemon boostedTarget = *target;
+            struct BattlePokemon currentTarget = *target;
+            u32 boostedFirst;
+            u32 currentFirst;
+            u32 boostedSecond = 0;
+            u32 currentSecond = 0;
+
+            if (likelyIncoming >= boostedAttacker.hp)
+                boostedAttacker.hp = 0;
+            else
+                boostedAttacker.hp -= likelyIncoming;
+            if (likelyIncoming >= currentAttacker.hp)
+                currentAttacker.hp = 0;
+            else
+                currentAttacker.hp -= likelyIncoming;
+
+            boostedFirst = boostedAttacker.hp == 0 ? 0
+                         : GetFollowUpDamage(&boostedAttacker, &boostedTarget,
+                                             targetBattler, moveSlot);
+            currentFirst = currentAttacker.hp == 0 ? 0
+                         : GetFollowUpDamage(&currentAttacker, &currentTarget,
+                                             targetBattler, moveSlot);
+            if (boostedFirst >= boostedTarget.hp)
+                boostedTarget.hp = 0;
+            else
+                boostedTarget.hp -= boostedFirst;
+            if (currentFirst >= currentTarget.hp)
+                currentTarget.hp = 0;
+            else
+                currentTarget.hp -= currentFirst;
+            if (boostedAttacker.hp != 0 && boostedTarget.hp != 0)
+                boostedSecond = GetNextFollowUpDamage(&boostedAttacker, &boostedTarget,
+                                                       targetBattler, moveSlot);
+            if (currentAttacker.hp != 0 && currentTarget.hp != 0)
+                currentSecond = GetNextFollowUpDamage(&currentAttacker, &currentTarget,
+                                                       targetBattler, moveSlot);
+            if (boostedSecond > currentSecond)
+                secondTurnValue = (boostedSecond - currentSecond) * 100
+                                / target->maxHP / 12;
+        }
+
+        if (offensiveValue + defensiveValue == 0)
+            return -10;
+        if (expectedSurvivalPercent == 0)
+            return -25;
+        return (offensiveValue + defensiveValue) * expectedSurvivalPercent / 100
+             + secondTurnValue * expectedSurvivalPercent / 100;
+    }
+}
+
+static s32 GetShortHorizonMoveValue(u8 moveSlot, struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u32 currentDamage, u32 likelyIncoming, u32 adverseIncoming)
+{
+    struct BattlePokemon likelyAttacker = *attacker;
+    struct BattlePokemon adverseAttacker = *attacker;
+    struct BattlePokemon likelyTarget = *target;
+    struct BattlePokemon adverseTarget = *target;
+    u16 move = attacker->moves[moveSlot];
+    u32 accuracy;
+    u32 adverseDamage;
+    u32 likelyFollowUp = 0;
+    u32 adverseFollowUp = 0;
+    u32 likelySecondFollowUp = 0;
+    u32 adverseSecondFollowUp = 0;
+    u32 expectedFollowUp;
+    u32 expectedSecondFollowUp;
+    s32 likelyHp;
+    s32 adverseHp;
+
+    if (target->maxHP == 0 || attacker->maxHP == 0 || currentDamage == 0)
+        return 0;
+
+    switch (gBattleMoves[move].effect)
+    {
+    case EFFECT_RAZOR_WIND:
+    case EFFECT_SKY_ATTACK:
+    case EFFECT_SKULL_BASH:
+    case EFFECT_SOLAR_BEAM:
+    case EFFECT_RECHARGE:
+    case EFFECT_FOCUS_PUNCH:
+        return 0;
+    }
+
+    if (currentDamage >= likelyTarget.hp)
+        likelyTarget.hp = 0;
+    else
+        likelyTarget.hp -= currentDamage;
+
+    accuracy = GetExpectedMoveAccuracy(attacker, target, move, gActiveBattler, targetBattler);
+    adverseDamage = accuracy < 100 ? 0 : currentDamage * 85 / 92;
+    if (adverseDamage >= adverseTarget.hp)
+        adverseTarget.hp = 0;
+    else
+        adverseTarget.hp -= adverseDamage;
+
+    likelyHp = likelyIncoming >= likelyAttacker.hp ? 0 : likelyAttacker.hp - likelyIncoming;
+    adverseHp = adverseIncoming >= adverseAttacker.hp ? 0 : adverseAttacker.hp - adverseIncoming;
+    likelyAttacker.hp = likelyHp;
+    adverseAttacker.hp = adverseHp;
+
+    if (likelyAttacker.hp != 0 && likelyTarget.hp != 0)
+    {
+        likelyFollowUp = GetFollowUpDamage(&likelyAttacker, &likelyTarget, targetBattler, moveSlot);
+        if (likelyFollowUp >= likelyTarget.hp)
+            likelyTarget.hp = 0;
+        else
+            likelyTarget.hp -= likelyFollowUp;
+        if (likelyAttacker.hp != 0 && likelyTarget.hp != 0)
+            likelySecondFollowUp = GetNextFollowUpDamage(&likelyAttacker, &likelyTarget,
+                                                         targetBattler, moveSlot);
+    }
+    if (adverseAttacker.hp != 0 && adverseTarget.hp != 0)
+    {
+        adverseFollowUp = GetFollowUpDamage(&adverseAttacker, &adverseTarget, targetBattler, moveSlot);
+        if (adverseFollowUp >= adverseTarget.hp)
+            adverseTarget.hp = 0;
+        else
+            adverseTarget.hp -= adverseFollowUp;
+        if (adverseAttacker.hp != 0 && adverseTarget.hp != 0)
+            adverseSecondFollowUp = GetNextFollowUpDamage(&adverseAttacker, &adverseTarget,
+                                                          targetBattler, moveSlot);
+    }
+
+    // Keep the likely continuation dominant, but reserve weight for an adverse reply.
+    expectedFollowUp = (likelyFollowUp * 3 + adverseFollowUp) / 4;
+    expectedSecondFollowUp = (likelySecondFollowUp * 3 + adverseSecondFollowUp) / 4;
+    return expectedFollowUp * 100 / target->maxHP / 6
+         + expectedSecondFollowUp * 100 / target->maxHP / 12;
+}
+
+static u32 GetFollowUpDamage(struct BattlePokemon *attacker, struct BattlePokemon *target, u8 targetBattler, u8 usedMoveSlot)
+{
+    u32 bestDamage = 0;
+    u8 i;
+
+    for (i = 0; i < MAX_MON_MOVES; ++i)
+    {
+        u16 move = attacker->moves[i];
+        u32 damage;
+
+        if (!IsUsableSwitchAwareMove(i)
+         || gBattleMoves[move].power == 0
+         || (i == usedMoveSlot && attacker->pp[i] <= 1))
+            continue;
+
+        damage = GetSwitchMoveDamage(attacker, target, move, 0, gActiveBattler, targetBattler);
+        if (damage > bestDamage)
+            bestDamage = damage;
+    }
+
+    return bestDamage > target->hp ? target->hp : bestDamage;
+}
+
 static void LoadRevealedPlayerReserve(struct BattlePokemon *mon, u8 partyId)
 {
     struct PlayerPartyKnowledge *knowledge = &gBattleResources->battleHistory->playerParty[partyId];
-    u16 species = GetMonData(&gPlayerParty[partyId], MON_DATA_SPECIES);
-    u8 level = GetMonData(&gPlayerParty[partyId], MON_DATA_LEVEL);
-    u16 actualMaxHP = GetMonData(&gPlayerParty[partyId], MON_DATA_MAX_HP);
-    u16 actualHP = GetMonData(&gPlayerParty[partyId], MON_DATA_HP);
+    u16 species = knowledge->species;
+    u8 level = knowledge->level;
     const struct SpeciesInfo *speciesInfo = &gSpeciesInfo[species];
     u8 i;
 
@@ -2020,8 +3048,8 @@ static void LoadRevealedPlayerReserve(struct BattlePokemon *mon, u8 partyId)
     mon->spDefense = ((2 * speciesInfo->baseSpDefense + 31 + 32 / 4) * level) / 100 + 5;
     mon->level = level;
     mon->maxHP = ((2 * speciesInfo->baseHP + 31 + 32 / 4) * level) / 100 + level + 10;
-    mon->hp = actualMaxHP != 0 ? (mon->maxHP * actualHP) / actualMaxHP : mon->maxHP;
-    mon->status1 = GetMonData(&gPlayerParty[partyId], MON_DATA_STATUS);
+    mon->hp = knowledge->maxHP != 0 ? (mon->maxHP * knowledge->hp) / knowledge->maxHP : 0;
+    mon->status1 = knowledge->status;
     mon->item = knowledge->itemKnown ? knowledge->item : ITEM_NONE;
     mon->ability = GetKnownPlayerAbility(knowledge, species);
     mon->type1 = gSpeciesInfo[species].types[0];
@@ -2029,6 +3057,11 @@ static void LoadRevealedPlayerReserve(struct BattlePokemon *mon, u8 partyId)
     mon->status2 = 0;
     for (i = 0; i < NUM_BATTLE_STATS; ++i)
         mon->statStages[i] = DEFAULT_STAT_STAGE;
+    for (i = 0; i < MAX_MON_MOVES; ++i)
+    {
+        mon->moves[i] = knowledge->moves[i];
+        mon->pp[i] = knowledge->moves[i] == MOVE_NONE ? 0 : 1;
+    }
 }
 
 u8 AI_GetSwitchAwareMoveChoice(void)
@@ -2101,11 +3134,10 @@ u8 AI_GetSwitchAwareMoveChoice(void)
     // checks the player's party for healthy reserve Pokemon
     for (i = 0; i < PARTY_SIZE; ++i)
     {
-        u16 species = GetMonData(&gPlayerParty[i], MON_DATA_SPECIES_OR_EGG);
+        struct PlayerPartyKnowledge *knowledge =
+            &gBattleResources->battleHistory->playerParty[i];
 
-        if (species == SPECIES_NONE || species == SPECIES_EGG
-         || GetMonData(&gPlayerParty[i], MON_DATA_HP) == 0
-         || i == gBattleStruct->battlerPartyIndexes[targetBattler])
+        if (i >= gPlayerPartyCount || i == gBattleStruct->battlerPartyIndexes[targetBattler])
             continue;
         if (gBattleTypeFlags & BATTLE_TYPE_DOUBLE)
         {
@@ -2114,13 +3146,16 @@ u8 AI_GetSwitchAwareMoveChoice(void)
              && i == gBattleStruct->battlerPartyIndexes[partner])
                 continue;
         }
-        ++healthyReserves;
-
-        if (!gBattleResources->battleHistory->playerParty[i].revealed)
+        if (!knowledge->revealed || !knowledge->hpKnown)
         {
+            ++healthyReserves;
             ++unrevealedReserves;
             continue;
         }
+        if (knowledge->species == SPECIES_NONE || knowledge->species == SPECIES_EGG
+         || knowledge->hp == 0)
+            continue;
+        ++healthyReserves;
 
         // tests player's revealed reserves to see if they are a better switch-in than the active Pokemon
         LoadRevealedPlayerReserve(&predictedSwitch, i);
@@ -2596,7 +3631,7 @@ static u8 GetAI_ItemType(u8 itemId, const u8 *itemEffect) // NOTE: should take u
         return AI_ITEM_NOT_RECOGNIZABLE;
 }
 
-static bool8 ShouldUseItem(void)
+static bool8 ShouldUseItem(bool8 commit, s32 *utility)
 {
     s32 i;
     u8 validMons = 0;
@@ -2701,9 +3736,83 @@ static bool8 ShouldUseItem(void)
         }
         if (shouldUse)
         {
-            BtlController_EmitTwoReturnValues(1, B_ACTION_USE_ITEM, 0);
-            *(gBattleStruct->chosenItem + (gActiveBattler / 2) * 2) = item;
-            gBattleResources->battleHistory->trainerItems[i] = 0;
+            if (utility != NULL)
+            {
+                u32 healing = 0;
+                u32 incomingThreat = 0;
+                u32 riskPercent = 0;
+                u32 progressPercent = 0;
+                s32 continuationValue = 0;
+                s32 teamValue = 0;
+                u8 itemType = *(gBattleStruct->AI_itemType + gActiveBattler / 2);
+                u8 battlerId;
+                u16 predictedHp;
+
+                if (gBattleMons[gActiveBattler].maxHP != 0)
+                {
+                    if (itemType == AI_ITEM_FULL_RESTORE)
+                        healing = gBattleMons[gActiveBattler].maxHP - gBattleMons[gActiveBattler].hp;
+                    else if (itemType == AI_ITEM_HEAL_HP)
+                        healing = itemEffects[paramOffset];
+                    if (healing > gBattleMons[gActiveBattler].maxHP - gBattleMons[gActiveBattler].hp)
+                        healing = gBattleMons[gActiveBattler].maxHP - gBattleMons[gActiveBattler].hp;
+                    for (battlerId = 0; battlerId < MAX_BATTLERS_COUNT; ++battlerId)
+                    {
+                        u32 threat;
+
+                        if (GetBattlerSide(battlerId) == GetBattlerSide(gActiveBattler)
+                         || (gAbsentBattlerFlags & gBitTable[battlerId]))
+                            continue;
+                        threat = GetKnownPlayerThreat(battlerId, &gBattleMons[gActiveBattler]);
+                        if (threat > incomingThreat)
+                            incomingThreat = threat;
+                    }
+                    riskPercent = incomingThreat * 100 / gBattleMons[gActiveBattler].maxHP;
+                    if (riskPercent > 100)
+                        riskPercent = 100;
+                    progressPercent = healing * 180 / gBattleMons[gActiveBattler].maxHP;
+                    if (riskPercent > 50)
+                        continuationValue += 10;
+                    if (incomingThreat >= gBattleMons[gActiveBattler].hp + healing)
+                        continuationValue -= 30;
+                    else if (incomingThreat >= gBattleMons[gActiveBattler].hp)
+                        continuationValue += 15;
+                    if (itemType == AI_ITEM_FULL_RESTORE
+                     && (gBattleMons[gActiveBattler].status1 != 0
+                      || gBattleMons[gActiveBattler].status2 & STATUS2_CONFUSION))
+                        continuationValue += 10;
+                }
+                else if (itemType == AI_ITEM_CURE_CONDITION)
+                {
+                    continuationValue += 25;
+                    if (*(gBattleStruct->AI_itemFlags + gActiveBattler / 2) & (0x20 | 0x4 | 0x2))
+                        continuationValue += 10;
+                }
+                else if (itemType == AI_ITEM_X_STAT)
+                    continuationValue += 15;
+                else if (itemType == AI_ITEM_GUARD_SPECS)
+                    continuationValue += 10;
+
+                predictedHp = gBattleMons[gActiveBattler].hp + healing;
+                if (predictedHp > gBattleMons[gActiveBattler].maxHP)
+                    predictedHp = gBattleMons[gActiveBattler].maxHP;
+                if (incomingThreat >= predictedHp)
+                    predictedHp = 0;
+                else
+                    predictedHp -= incomingThreat;
+                teamValue = GetAIPlanTeamDelta(
+                    gBattleStruct->battlerPartyIndexes[gActiveBattler],
+                    predictedHp, PARTY_SIZE, 0);
+                *utility = GetSharedActionUtility(80, progressPercent, riskPercent,
+                                                  continuationValue, teamValue,
+                                                  FALSE, TRUE);
+            }
+            if (commit)
+            {
+                BtlController_EmitTwoReturnValues(1, B_ACTION_USE_ITEM, 0);
+                *(gBattleStruct->chosenItem + (gActiveBattler / 2) * 2) = item;
+                gBattleResources->battleHistory->trainerItems[i] = 0;
+            }
             return shouldUse;
         }
     }

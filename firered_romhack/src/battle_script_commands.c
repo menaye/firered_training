@@ -4451,6 +4451,26 @@ static void Cmd_typecalc2(void)
 
 static void Cmd_returnatktoball(void)
 {
+    if (GetBattlerSide(gBattlerAttacker) == B_SIDE_PLAYER)
+    {
+        u8 partyId = gBattlerPartyIndexes[gBattlerAttacker];
+
+        if (partyId < PARTY_SIZE)
+        {
+            struct PlayerPartyKnowledge *knowledge =
+                &gBattleResources->battleHistory->playerParty[partyId];
+            struct BattlePokemon *mon = &gBattleMons[gBattlerAttacker];
+
+            knowledge->revealed = TRUE;
+            knowledge->species = mon->species;
+            knowledge->level = mon->level;
+            knowledge->hp = mon->hp;
+            knowledge->maxHP = mon->maxHP;
+            knowledge->status = mon->status1;
+            knowledge->hpKnown = TRUE;
+        }
+    }
+
     gActiveBattler = gBattlerAttacker;
     if (!(gHitMarker & HITMARKER_FAINTED(gActiveBattler)))
     {
@@ -5662,6 +5682,10 @@ static void Cmd_removeitem(void)
 
     usedHeldItem = &gBattleStruct->usedHeldItems[gActiveBattler];
     *usedHeldItem = gBattleMons[gActiveBattler].item;
+    if (GetBattlerSide(gActiveBattler) == B_SIDE_PLAYER
+     && gBattlerPartyIndexes[gActiveBattler] < PARTY_SIZE
+     && gBattleStruct->consumedHeldItems[gBattlerPartyIndexes[gActiveBattler]] == ITEM_NONE)
+        gBattleStruct->consumedHeldItems[gBattlerPartyIndexes[gActiveBattler]] = gBattleMons[gActiveBattler].item;
     gBattleMons[gActiveBattler].item = ITEM_NONE;
 
     BtlController_EmitSetMonData(BUFFER_A, REQUEST_HELDITEM_BATTLE, 0, sizeof(gBattleMons[gActiveBattler].item), &gBattleMons[gActiveBattler].item);

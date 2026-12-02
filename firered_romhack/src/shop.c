@@ -23,6 +23,7 @@
 #include "fieldmap.h"
 #include "event_object_movement.h"
 #include "money.h"
+#include "pokemon.h"
 #include "quest_log.h"
 #include "script.h"
 #include "constants/songs.h"
@@ -136,6 +137,27 @@ static void Task_ExitBuyMenu(u8 taskId);
 static void DebugFunc_PrintPurchaseDetails(u8 taskId);
 static void DebugFunc_PrintShopMenuHistoryBeforeClearMaybe(void);
 static void RecordTransactionForQuestLog(void);
+
+static bool8 IsTMItem(u16 itemId)
+{
+    return itemId >= ITEM_TM01 && itemId < ITEM_HM01;
+}
+
+static bool8 PlayerOwnsTM(u16 itemId)
+{
+    u8 i;
+
+    if (CheckBagHasItem(itemId, 1))
+        return TRUE;
+
+    for (i = 0; i < gPlayerPartyCount; i++)
+    {
+        if (GetMonData(&gPlayerParty[i], MON_DATA_HELD_ITEM, NULL) == itemId)
+            return TRUE;
+    }
+
+    return FALSE;
+}
 
 static const struct MenuAction sShopMenuActions_BuySellQuit[] =
 {
@@ -892,7 +914,12 @@ static void Task_BuyMenu(u8 taskId)
             BuyMenuPrintCursor(tListTaskId, 2);
             RecolorItemDescriptionBox(1);
             sShopData.itemPrice = ItemId_GetPrice(itemId);
-            if (!IsEnoughMoney(&gSaveBlock1Ptr->money, sShopData.itemPrice))
+            if (sShopData.martType == MART_TYPE_TMHM && IsTMItem(itemId) && PlayerOwnsTM(itemId))
+            {
+                CopyItemName(itemId, gStringVar1);
+                BuyMenuDisplayMessage(taskId, gText_AlreadyHaveTM, BuyMenuReturnToItemList);
+            }
+            else if (!IsEnoughMoney(&gSaveBlock1Ptr->money, sShopData.itemPrice))
             {
                 BuyMenuDisplayMessage(taskId, gText_YouDontHaveMoney, BuyMenuReturnToItemList);
             }
@@ -926,7 +953,10 @@ static void Task_BuyHowManyDialogueInit(u8 taskId)
     else
         sShopData.maxQuantity = (u8)maxQuantity;
 
-    if (maxQuantity != 1)
+    if (sShopData.martType == MART_TYPE_TMHM && IsTMItem(tItemId))
+        sShopData.maxQuantity = 1;
+
+    if (sShopData.maxQuantity != 1)
         BuyQuantityAddScrollIndicatorArrows();
 
     gTasks[taskId].func = Task_BuyHowManyDialogueHandleInput;
@@ -980,6 +1010,13 @@ static void BuyMenuTryMakePurchase(u8 taskId)
     s16 *data = gTasks[taskId].data;
 
     PutWindowTilemap(4);
+    if (sShopData.martType == MART_TYPE_TMHM && IsTMItem(tItemId) && PlayerOwnsTM(tItemId))
+    {
+        CopyItemName(tItemId, gStringVar1);
+        BuyMenuDisplayMessage(taskId, gText_AlreadyHaveTM, BuyMenuReturnToItemList);
+        return;
+    }
+
     if (AddBagItem(tItemId, tItemCount) == TRUE)
     {
         BuyMenuDisplayMessage(taskId, gText_HereYouGoThankYou, BuyMenuSubtractMoney);
@@ -1142,4 +1179,3 @@ void CreateDecorationShop2Menu(const u16 *itemsForSale)
     CreateShopMenu(MART_TYPE_DECOR2);
     SetShopMenuCallback(ScriptContext_Enable);
 }
-

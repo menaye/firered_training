@@ -208,6 +208,10 @@ bool8 AddBagItem(u16 itemId, u16 count)
         return FALSE;
 
     pocket = ItemId_GetPocket(itemId) - 1;
+    if (itemId >= ITEM_TM01 && itemId < ITEM_HM01
+     && (count != 1 || CheckBagHasItem(itemId, 1)))
+        return FALSE;
+
     for (i = 0; i < gBagPockets[pocket].capacity; i++)
     {
         if (gBagPockets[pocket].itemSlots[i].itemId == itemId)

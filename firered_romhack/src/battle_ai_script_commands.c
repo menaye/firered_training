@@ -499,6 +499,12 @@ static void RecordLastUsedMoveByTarget(void)
         {
             struct PlayerPartyKnowledge *knowledge = &BATTLE_HISTORY->playerParty[partyId];
             knowledge->revealed = TRUE;
+            knowledge->species = gBattleMons[gBattlerTarget].species;
+            knowledge->level = gBattleMons[gBattlerTarget].level;
+            knowledge->hp = gBattleMons[gBattlerTarget].hp;
+            knowledge->maxHP = gBattleMons[gBattlerTarget].maxHP;
+            knowledge->status = gBattleMons[gBattlerTarget].status1;
+            knowledge->hpKnown = TRUE;
 
             if (gLastMoves[gBattlerTarget] != MOVE_NONE
              && gLastMoves[gBattlerTarget] != MOVE_UNAVAILABLE)
@@ -1202,10 +1208,7 @@ static void Cmd_count_alive_pokemon(void)
     else
         battlerId = gBattlerTarget;
 
-    if (GetBattlerSide(battlerId) == B_SIDE_PLAYER)
-        party = gPlayerParty;
-    else
-        party = gEnemyParty;
+    party = GetBattlerSide(battlerId) == B_SIDE_PLAYER ? NULL : gEnemyParty;
 
     if (gBattleTypeFlags & BATTLE_TYPE_DOUBLE)
     {
@@ -1218,6 +1221,24 @@ static void Cmd_count_alive_pokemon(void)
     {
         battlerOnField1 = gBattlerPartyIndexes[battlerId];
         battlerOnField2 = gBattlerPartyIndexes[battlerId];
+    }
+
+    if (GetBattlerSide(battlerId) == B_SIDE_PLAYER)
+    {
+        u8 partyId;
+
+        for (partyId = 0; partyId < gPlayerPartyCount; ++partyId)
+        {
+            struct PlayerPartyKnowledge *knowledge =
+                &BATTLE_HISTORY->playerParty[partyId];
+
+            if (partyId == battlerOnField1 || partyId == battlerOnField2)
+                continue;
+            if (!knowledge->hpKnown || knowledge->hp != 0)
+                AI_THINKING_STRUCT->funcResult++;
+        }
+        sAIScriptPtr += 2;
+        return;
     }
 
     for (i = 0; i < PARTY_SIZE; i++)
@@ -1405,20 +1426,17 @@ static void Cmd_nullsub_33(void)
 static void Cmd_if_status_in_party(void)
 {
     struct Pokemon *party;
-    struct Pokemon *partyPtr;
     s32 i;
     u32 statusToCompareTo;
-    // u8 battlerId
+    u8 battlerId;
 
-    // for whatever reason, game freak put the party pointer into 2 variables instead of 1
-    // it's possible at some point the switch encompassed the whole function and used each respective variable creating largely duplicate code.
     switch (sAIScriptPtr[1])
     {
     case 1:
-        party = partyPtr = gEnemyParty;
+        party = gEnemyParty;
         break;
     default:
-        party = partyPtr = gPlayerParty;
+        party = NULL;
         break;
     }
 
@@ -1438,11 +1456,54 @@ static void Cmd_if_status_in_party(void)
 
     statusToCompareTo = T1_READ_32(sAIScriptPtr + 2);
 
+    if (party == NULL)
+    {
+        for (battlerId = 0; battlerId < MAX_BATTLERS_COUNT; ++battlerId)
+        {
+            u8 partyId;
+            struct PlayerPartyKnowledge *knowledge;
+
+            if (GetBattlerSide(battlerId) != B_SIDE_PLAYER
+             || (gAbsentBattlerFlags & gBitTable[battlerId]))
+                continue;
+            partyId = gBattleStruct->battlerPartyIndexes[battlerId];
+            if (partyId >= PARTY_SIZE)
+                continue;
+
+            knowledge = &BATTLE_HISTORY->playerParty[partyId];
+            knowledge->revealed = TRUE;
+            knowledge->species = gBattleMons[battlerId].species;
+            knowledge->level = gBattleMons[battlerId].level;
+            knowledge->hp = gBattleMons[battlerId].hp;
+            knowledge->maxHP = gBattleMons[battlerId].maxHP;
+            knowledge->status = gBattleMons[battlerId].status1;
+            knowledge->hpKnown = TRUE;
+        }
+    }
+
     for (i = 0; i < PARTY_SIZE; i++)
     {
-        u16 species = GetMonData(&party[i], MON_DATA_SPECIES);
-        u16 hp = GetMonData(&party[i], MON_DATA_HP);
-        u32 status = GetMonData(&party[i], MON_DATA_STATUS);
+        u16 species;
+        u16 hp;
+        u32 status;
+
+        if (party == NULL)
+        {
+            struct PlayerPartyKnowledge *knowledge =
+                &BATTLE_HISTORY->playerParty[i];
+
+            species = knowledge->species;
+            hp = knowledge->hpKnown ? knowledge->hp : 0;
+            status = knowledge->status;
+            if (!knowledge->hpKnown)
+                continue;
+        }
+        else
+        {
+            species = GetMonData(&party[i], MON_DATA_SPECIES);
+            hp = GetMonData(&party[i], MON_DATA_HP);
+            status = GetMonData(&party[i], MON_DATA_STATUS);
+        }
 
         if (species != SPECIES_NONE && species != SPECIES_EGG && hp != 0 && status == statusToCompareTo)
         {
@@ -1458,7 +1519,6 @@ static void Cmd_if_status_in_party(void)
 static void Cmd_if_status_not_in_party(void)
 {
     struct Pokemon *party;
-    struct Pokemon *partyPtr;
     s32 i;
     u32 statusToCompareTo;
     //u8 battlerId
@@ -1466,10 +1526,10 @@ static void Cmd_if_status_not_in_party(void)
     switch (sAIScriptPtr[1])
     {
     case 1:
-        party = partyPtr = gEnemyParty;
+        party = gEnemyParty;
         break;
     default:
-        party = partyPtr = gPlayerParty;
+        party = NULL;
         break;
     }
 
@@ -1477,9 +1537,27 @@ static void Cmd_if_status_not_in_party(void)
 
     for (i = 0; i < PARTY_SIZE; i++)
     {
-        u16 species = GetMonData(&party[i], MON_DATA_SPECIES);
-        u16 hp = GetMonData(&party[i], MON_DATA_HP);
-        u32 status = GetMonData(&party[i], MON_DATA_STATUS);
+        u16 species;
+        u16 hp;
+        u32 status;
+
+        if (party == NULL)
+        {
+            struct PlayerPartyKnowledge *knowledge =
+                &BATTLE_HISTORY->playerParty[i];
+
+            if (!knowledge->hpKnown)
+                continue;
+            species = knowledge->species;
+            hp = knowledge->hp;
+            status = knowledge->status;
+        }
+        else
+        {
+            species = GetMonData(&party[i], MON_DATA_SPECIES);
+            hp = GetMonData(&party[i], MON_DATA_HP);
+            status = GetMonData(&party[i], MON_DATA_STATUS);
+        }
 
         // everytime the status is found, the AI's logic jumps further and further past its intended destination. this results in a broken AI macro and is probably why it is unused.
         if (species != SPECIES_NONE && species != SPECIES_EGG && hp != 0 && status == statusToCompareTo)

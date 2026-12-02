@@ -393,6 +393,7 @@ u8 GetCurrentLevelCap(void);
 u32 GetMonExpWithLevelCap(u16 species, u32 exp);
 u32 CanMonLearnTMHM(struct Pokemon *mon, u8 tm);
 u8 GetMoveRelearnerMoves(struct Pokemon *mon, u16 *moves);
+u8 GetEggMovesBySpecies(u16 species, u16 *moves);
 u8 GetLevelUpMovesBySpecies(u16 species, u16 *moves);
 u8 GetNumberOfRelearnableMoves(struct Pokemon *mon);
 u16 SpeciesToPokedexNum(u16 species);

@@ -36,6 +36,24 @@ PalletTown_Text_RoxanneDrillUnavailable::
     .string "From what you showed me, I know\n"
     .string "you can best them!$"
 
+PalletTown_Text_RoxanneRematchIntro::
+    .string "Since you became the CHAMPION, I've\n"
+    .string "built a new team of Rock types!\p"
+    .string "Let's see how your skills have\n"
+    .string "grown!{PLAY_BGM}{MUS_ENCOUNTER_GYM_LEADER}$"
+
+PalletTown_Text_RoxanneRematchNotEnoughMons::
+    .string "You'll need at least two\n"
+    .string "POKéMON for a double battle.$"
+
+PalletTown_Text_RoxanneRematchDefeat::
+    .string "Your strength has reached new\n"
+    .string "heights. An impressive battle!$"
+
+PalletTown_Text_RoxanneRematchAfter::
+    .string "I'll keep studying and training.\n"
+    .string "Thank you for the battle!$"
+
 PalletTown_Text_CanStoreItemsAndMonsInPC::
     .string "Technology is incredible!\p"
     .string "You can now store and recall items\n"
